@@ -54,8 +54,13 @@ def main():
         sys.exit("could not get a frame")
 
     zones = load_zones()
-    cam = zones.setdefault(args.camera, {"_size": [frame.shape[1], frame.shape[0]], "zones": []})
-    cam["_size"] = [frame.shape[1], frame.shape[0]]
+    h, w = frame.shape[:2]
+    cam = zones.setdefault(args.camera, {"_size": [w, h], "zones": []})
+    ow, oh = cam.get("_size") or (w, h)
+    if (ow, oh) != (w, h):  # zones were drawn on another resolution: bring them into this frame's pixels
+        for z in cam["zones"]:
+            z["points"] = [[round(x * w / ow), round(y * h / oh)] for x, y in z["points"]]
+    cam["_size"] = [w, h]
     pts: list[list[int]] = []
     ztype = ["machine"]
     dirty = [False]
@@ -81,8 +86,9 @@ def main():
         k = cv2.waitKey(30) & 0xFF
         if k in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
             ztype[0] = ZONE_TYPES[k - ord("1")]
-        elif k == 13 and len(pts) >= 3:
-            name = input(f"Zone name (type={ztype[0]}): ").strip() or f"{ztype[0]}_{len(cam['zones']) + 1}"
+        elif k in (10, 13) and len(pts) >= 3:   # ENTER is 13 on Windows, 10 or 13 on Linux
+            default = f"{args.camera}_{ztype[0]}_{len(cam['zones']) + 1}"   # unique across cameras
+            name = input(f"Zone name (type={ztype[0]}) [{default}]: ").strip() or default
             cam["zones"].append({"name": name, "type": ztype[0], "points": [list(p) for p in pts]})
             pts.clear()
             dirty[0] = True

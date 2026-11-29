@@ -17,6 +17,10 @@ detector:
   device: 0                       # GPU index, or "cpu"
   half: true                      # FP16 on GPU
   batch_cameras: 16               # frames sent to the GPU in one batch
+  # Non-person classes that count as machines. Empty = every other class of the model
+  # (with the stock COCO model that includes chairs, cups, ...; list your machine classes after training).
+  machine_classes: []
+  suppress_iou: 0.7               # drop a "person" box overlapping a MORE confident machine box this much; 0 = off
 
 tracker:                          # supervision.ByteTrack
   track_activation_threshold: 0.35
@@ -35,13 +39,15 @@ faces:
   min_face_px: 40                 # ignore faces smaller than this (too blurry to recognise)
   min_det_score: 0.60
   match_threshold: 0.45           # cosine similarity; raise to reduce false matches
-  attempts_per_track: 8           # stop trying once a track is identified or after N tries
-  retry_every_n_frames: 5
+  attempts_per_track: 8           # give up after N faces were seen on a track without a match
+                                  # (frames with no usable face - back turned, too far - are not counted)
+  retry_every_n_frames: 5         # look for a face on every Nth frame of an unidentified track
   save_unknown_crops: true        # store unknown faces in data/faces/unknown for review/enrolment
 
 analytics:
   occupancy_every_seconds: 60     # write people-per-zone snapshot every N seconds
   track_timeout_seconds: 10       # close a track in the DB if unseen this long
+  zone_exit_grace_seconds: 2      # a zone visit ends only after this long outside (stops edge flicker)
 
 display:
   show: false                     # true = open a mosaic window with boxes (debugging)

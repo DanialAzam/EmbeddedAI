@@ -1,4 +1,9 @@
-data/factory_vision.db
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+.venv/
+.env
 data/faces/enroll/*/
 data/faces/unknown/*
 data/faces/seen/*

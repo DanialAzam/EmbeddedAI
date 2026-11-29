@@ -1,13 +1,25 @@
-# Install PyTorch with CUDA FIRST from https://pytorch.org/get-started/locally/  e.g.
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-ultralytics>=8.2.0          # YOLOv8 / YOLO11 training + inference
-supervision>=0.22.0         # ByteTrack tracker, box utils
-insightface>=0.7.3          # SCRFD face detector + ArcFace recogniser
-onnxruntime-gpu>=1.17       # runs the InsightFace models on the GPU (use onnxruntime on CPU-only PCs)
-opencv-python>=4.9
-numpy>=1.24,<2.0            # insightface wheels are built against numpy 1.x
+# Use Python 3.11 (3.10 - 3.13 resolve too; 3.11 is what the end-to-end test ran on).
+#
+# 1. Install PyTorch with CUDA FIRST, using the exact command for your driver from
+#    https://pytorch.org/get-started/locally/  (pip, CUDA build). Do not let pip replace it later:
+#    never run "pip install -U ..." on this environment.
+# 2. pip install -r requirements.txt
+# 3. insightface pulls in the CPU "onnxruntime", which hides "onnxruntime-gpu" (same module name),
+#    so face recognition would silently run on the CPU. Fix it with:
+#       pip uninstall -y onnxruntime onnxruntime-gpu
+#       pip install onnxruntime-gpu
+#    ("pip check" will then say insightface wants onnxruntime: that is expected and harmless.)
+# 4. python tools/check_env.py      -> every line should say OK
+ultralytics>=8.2.0               # YOLOv8 / YOLO11 training + inference
+supervision>=0.22.0,<0.31        # ByteTrack tracker + box utils (sv.ByteTrack was removed in 0.31)
+insightface>=0.7.3               # SCRFD face detector + ArcFace recogniser
+onnxruntime-gpu>=1.17            # runs the InsightFace models on the GPU (see step 3)
+scikit-image<2.2                 # insightface's face alignment uses an API scikit-image removes in 2.2
+opencv-python>=4.9               # the GUI build: the ROI editor and --show need cv2.imshow
+numpy>=1.24
 pyyaml>=6.0
 sqlalchemy>=2.0
-psycopg2-binary>=2.9        # only needed for PostgreSQL
+psycopg2-binary>=2.9             # only needed for PostgreSQL
 pandas>=2.0
-streamlit>=1.35             # dashboard
+streamlit>=1.40                  # dashboard
+pytest>=7                        # python -m pytest tests -q

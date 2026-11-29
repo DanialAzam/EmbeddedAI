@@ -15,19 +15,39 @@ DATA_DIR = ROOT / "data"
 _ENV = re.compile(r"\$\{(\w+)\}")
 
 
+_WARNED: set[str] = set()
+
+
 def _expand_env(text: str) -> str:
-    """Replace ${VAR} with the environment variable (empty if unset)."""
-    return _ENV.sub(lambda m: os.environ.get(m.group(1), ""), text)
+    """Replace ${VAR} with the environment variable. Warns once when it is not set (e.g. DAHUA_PASS)."""
+    def sub(m):
+        if m.group(1) not in os.environ and m.group(1) not in _WARNED:
+            _WARNED.add(m.group(1))
+            print(f"WARNING: environment variable {m.group(1)} is not set (used in config)")
+        return os.environ.get(m.group(1), "")
+    return _ENV.sub(sub, text)
+
+
+def _expand(obj):
+    """Expand ${VAR} inside parsed values (never in the YAML text, where a backslash or quote in a
+    password would be read as YAML syntax)."""
+    if isinstance(obj, str):
+        return _expand_env(obj)
+    if isinstance(obj, list):
+        return [_expand(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _expand(v) for k, v in obj.items()}
+    return obj
 
 
 def load_settings(path: str | Path | None = None) -> dict:
     path = Path(path) if path else CONFIG_DIR / "settings.yaml"
-    return yaml.safe_load(_expand_env(path.read_text()))
+    return _expand(yaml.safe_load(path.read_text()))
 
 
 def load_cameras(path: str | Path | None = None, only_enabled: bool = True) -> list[dict]:
     path = Path(path) if path else CONFIG_DIR / "cameras.yaml"
-    cams = yaml.safe_load(_expand_env(path.read_text()))["cameras"]
+    cams = _expand(yaml.safe_load(path.read_text()))["cameras"]
     return [c for c in cams if c.get("enabled", True) or not only_enabled]
 
 

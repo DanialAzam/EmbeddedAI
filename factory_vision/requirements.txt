@@ -1,0 +1,13 @@
+# Install PyTorch with CUDA FIRST from https://pytorch.org/get-started/locally/  e.g.
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+ultralytics>=8.2.0          # YOLOv8 / YOLO11 training + inference
+supervision>=0.22.0         # ByteTrack tracker, box utils
+insightface>=0.7.3          # SCRFD face detector + ArcFace recogniser
+onnxruntime-gpu>=1.17       # runs the InsightFace models on the GPU (use onnxruntime on CPU-only PCs)
+opencv-python>=4.9
+numpy>=1.24,<2.0            # insightface wheels are built against numpy 1.x
+pyyaml>=6.0
+sqlalchemy>=2.0
+psycopg2-binary>=2.9        # only needed for PostgreSQL
+pandas>=2.0
+streamlit>=1.35             # dashboard

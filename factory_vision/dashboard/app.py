@@ -83,12 +83,13 @@ with tab1:
     st.caption(f"Enrolled but not seen on this day ({len(missing)}): " + ", ".join(missing))
 
 with tab2:
-    zv = q("""SELECT z.zone_name, z.zone_type, COALESCE(p.name, 'unknown') AS person,
+    zv = q("""SELECT z.camera_id, z.zone_name, z.zone_type, COALESCE(p.name, 'unknown') AS person,
                      COUNT(*) AS visits, SUM(z.dwell_seconds) AS seconds
               FROM zone_visits z JOIN tracks t ON t.id = z.track_db_id
               LEFT JOIN persons p ON p.id = t.person_id
               WHERE z.entered_at >= :s AND z.entered_at < :e AND z.camera_id IN :cams
-              GROUP BY z.zone_name, z.zone_type, COALESCE(p.name, 'unknown')""", s=start, e=end, cams=cam_sel)
+              GROUP BY z.camera_id, z.zone_name, z.zone_type, COALESCE(p.name, 'unknown')""",
+           s=start, e=end, cams=cam_sel)
     zv["minutes"] = (zv.pop("seconds").fillna(0) / 60.0).round(1)
     st.dataframe(zv.sort_values("minutes", ascending=False), hide_index=True)
     st.caption("Visits still in progress count once the person leaves the zone.")

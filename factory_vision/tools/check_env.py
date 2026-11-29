@@ -77,22 +77,52 @@ except ImportError:
     report("FAIL", "supervision is not installed", "pip install -r requirements.txt")
 
 # ---------------------------------------------------------------- faces
+def cuda_session_providers(ort) -> list[str]:
+    """Open a real session on a one-node model and return the providers it ended up with.
+    get_available_providers() lists CUDA whenever onnxruntime-gpu is installed, even when the CUDA or
+    cuDNN libraries cannot be loaded; every session then silently falls back to the CPU."""
+    from onnx import TensorProto, helper
+    io = [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1]) for n in ("x", "y")]
+    graph = helper.make_graph([helper.make_node("Identity", ["x"], ["y"])], "check", io[:1], io[1:])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8  # readable by every onnxruntime release that insightface supports
+    sess = ort.InferenceSession(model.SerializeToString(),
+                                providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+    return sess.get_providers()
+
+
 cpu_ort, gpu_ort = version("onnxruntime"), version("onnxruntime-gpu")
 try:
     import onnxruntime as ort
     providers = ort.get_available_providers()
-    if "CUDAExecutionProvider" in providers:
-        report("OK", f"onnxruntime {ort.__version__} has the CUDA provider")
-    elif want_gpu:
-        fix = "pip uninstall -y onnxruntime onnxruntime-gpu && pip install onnxruntime-gpu"
+    fix = "pip uninstall -y onnxruntime onnxruntime-gpu && pip install onnxruntime-gpu"
+    if not want_gpu:
+        report("OK", f"onnxruntime {ort.__version__} (CPU, as configured)")
+    elif "CUDAExecutionProvider" not in providers:
         why = "the CPU package 'onnxruntime' is hiding 'onnxruntime-gpu'" if cpu_ort and gpu_ort else \
               "'onnxruntime-gpu' is not installed"
         report("FAIL", "face recognition would run on the CPU", f"{why}. Fix: {fix}")
     else:
-        report("OK", f"onnxruntime {ort.__version__} (CPU, as configured)")
+        if hasattr(ort, "preload_dlls"):  # same start-up as fv/faces.py (torch is already imported above)
+            try:
+                ort.preload_dlls()
+            except Exception:  # noqa: BLE001 - only a best-effort helper
+                pass
+        try:
+            used = cuda_session_providers(ort)
+            if "CUDAExecutionProvider" in used:
+                report("OK", f"onnxruntime {ort.__version__} runs on the GPU", "tested with a real session")
+            else:
+                report("FAIL", "face recognition would run on the CPU",
+                       "onnxruntime-gpu is installed but could not load CUDA/cuDNN. The onnxruntime "
+                       "message above names the missing library and the CUDA/cuDNN versions it needs: install "
+                       "a CUDA build of PyTorch that matches (README step 1) or that CUDA + cuDNN runtime, "
+                       "and check the NVIDIA driver with nvidia-smi")
+        except Exception as e:  # noqa: BLE001 - e.g. onnx missing; the face engine will still report it
+            report("WARN", "could not test onnxruntime on the GPU", f"{type(e).__name__}: {e}")
     if cpu_ort and gpu_ort and "CUDAExecutionProvider" in providers:
         report("WARN", "both onnxruntime and onnxruntime-gpu are installed",
-               "works now, but reinstalling packages can break it again; see README step 3")
+               f"works now, but reinstalling packages can break it again. Fix: {fix}")
 except ImportError:
     report("FAIL", "onnxruntime is not installed", "pip install onnxruntime-gpu")
 

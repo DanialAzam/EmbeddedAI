@@ -1,9 +1,10 @@
 """Main loop: 16 cameras -> batched YOLO -> per-camera ByteTrack -> zones -> faces -> database."""
 from __future__ import annotations
 
+import re
 import signal
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +13,8 @@ import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
 
 from .config import DATA_DIR, db_url, load_cameras, load_settings, load_zones
-from .db import Event, Occupancy, Track, ZoneVisit, gallery_signature, load_gallery, make_session_factory
+from .db import (Event, Occupancy, Person, Track, ZoneVisit, close_stale_visits, gallery_signature, load_gallery,
+                 make_session_factory)
 from .zones import CameraZones, foot_point
 
 
@@ -22,11 +24,15 @@ class TrackState:
     last_seen: float
     frames: int = 0
     face_attempts: int = 0          # faces actually seen (and embedded) without a match
+    no_face_tries: int = 0          # consecutive looks that found no usable face (backs off)
     frames_since_try: int = 10**6
     person_id: int | None = None
     best_unknown_score: float = -1.0
     zone_visits: dict = field(default_factory=dict)  # zone name -> (ZoneVisit db id, entered ts)
     outside_since: dict = field(default_factory=dict)  # zone name -> ts of the first frame outside it
+
+    def copy(self) -> "TrackState":
+        return replace(self, zone_visits=dict(self.zone_visits), outside_since=dict(self.outside_since))
 
 
 class Pipeline:
@@ -34,6 +40,11 @@ class Pipeline:
         self.s = load_settings(settings_path)
         self.cameras = load_cameras()
         self.Session = make_session_factory(db_url(self.s))
+        with self.Session() as db:  # visits left open by a crash or power cut end at the last sighting
+            n = close_stale_visits(db, [c["id"] for c in load_cameras(only_enabled=False)])
+            db.commit()
+        if n:
+            print(f"Closed {n} zone visits left open by the previous run")
         self.zone_cfg = load_zones()
         self.zones: dict[str, tuple[tuple, CameraZones]] = {}
         self.tracks: dict[str, dict[int, TrackState]] = {c["id"]: {} for c in self.cameras}
@@ -54,8 +65,8 @@ class Pipeline:
         self.gallery = None
         if self.s["faces"]["enabled"]:
             from .faces import FaceEngine, Gallery
-            dev = self.s["detector"]["device"]
-            gpu = int(dev) if str(dev).isdigit() else -1
+            dev = re.fullmatch(r"(?:cuda:)?(\d+)", str(self.s["detector"]["device"]).strip().lower())
+            gpu = int(dev.group(1)) if dev else -1   # 0 or "cuda:0" -> GPU 0, "cpu" -> CPU
             self.faces = FaceEngine(self.s["faces"]["model_pack"], self.s["faces"]["det_size"], gpu)
             self._reload_gallery(force=True)
 
@@ -80,6 +91,11 @@ class Pipeline:
                 return
             self.gallery = Gallery(*load_gallery(db))
             self.gallery_sig = sig
+        # people removed since the last load must not be written into tracks / events any more
+        for states in self.tracks.values():
+            for st in states.values():
+                if st.person_id is not None and st.person_id not in self.gallery.names:
+                    st.person_id = None
         print(f"Face gallery: {len(set(self.gallery.person_ids.tolist()))} people, "
               f"{len(self.gallery.person_ids)} embeddings")
 
@@ -127,8 +143,9 @@ class Pipeline:
                     st.zone_visits[name] = (zv.id, ts)
                     if z.type == "restricted":
                         img = self._save_snapshot(frame, box, cam_id, tid, "restricted")
+                        pid = st.person_id if st.person_id is not None and db.get(Person, st.person_id) else None
                         db.add(Event(ts=now, camera_id=cam_id, kind="restricted_zone", track_db_id=st.db_id,
-                                     person_id=st.person_id, zone_name=name, image_path=img,
+                                     person_id=pid, zone_name=name, image_path=img,
                                      details=f"track {st.db_id} entered restricted zone {name}"))
             # A visit ends only after the person has been outside for zone_exit_grace_seconds, so box
             # jitter on a zone edge does not split one visit into many (or fire repeated alerts).
@@ -141,11 +158,13 @@ class Pipeline:
                 if ts - first_out >= grace:
                     self._close_visit(db, st, name, first_out)
 
-            # ---- faces: keep looking until identified. Frames without a usable face (back turned,
-            # too far away) cost nothing; give up only after N real faces failed to match.
+            # ---- faces: keep looking until identified. Looks that find no usable face (back turned,
+            # too far away) do not use up attempts, but back off (x2 each time, up to x16) so people
+            # whose face is never visible do not keep the face models busy.
+            interval = fcfg["retry_every_n_frames"] * 2 ** min(st.no_face_tries, 4)
             if (self.faces is not None and st.person_id is None
                     and st.face_attempts < fcfg["attempts_per_track"]
-                    and st.frames_since_try >= fcfg["retry_every_n_frames"]):
+                    and st.frames_since_try >= interval):
                 st.frames_since_try = 0
                 self._try_face(db, cam_id, now, frame, box, tid, st)
 
@@ -160,7 +179,9 @@ class Pipeline:
             return
         res = self.faces.best_face(crop, fcfg["min_face_px"], fcfg["min_det_score"])
         if res is None:
+            st.no_face_tries += 1
             return
+        st.no_face_tries = 0
         emb, fb, _ = res
         st.face_attempts += 1
         # Save the face with a margin: a tight crop gives the detector no context, so it could not be
@@ -168,9 +189,14 @@ class Pipeline:
         m = int(0.5 * max(fb[2] - fb[0], fb[3] - fb[1]))
         face_img = crop[max(fb[1] - m, 0):fb[3] + m, max(fb[0] - m, 0):fb[2] + m]
         pid, score = self.gallery.match(emb, fcfg["match_threshold"])
+        if pid is not None and db.get(Person, pid) is None:  # removed since the gallery was loaded
+            self.last_gallery_check = 0.0                    # reload the gallery on this loop iteration
+            return
         tr = db.get(Track, st.db_id)
         if pid is not None:
             st.person_id = pid
+            if tr.face_crop and Path(tr.face_crop).parent == self.unknown_dir:
+                Path(tr.face_crop).unlink(missing_ok=True)   # an earlier unknown crop of this same person
             path = self.known_dir / f"{cam_id}_{tr.id}.jpg"
             cv2.imwrite(str(path), face_img)
             tr.person_id, tr.match_score, tr.face_crop = pid, score, str(path)
@@ -195,8 +221,12 @@ class Pipeline:
         zv.exited_at = datetime.fromtimestamp(ts)
         zv.dwell_seconds = max(0.0, ts - entered)
 
-    def _expire_tracks(self, db, now_ts: float, newest_grab: dict | None = None):
+    def _expire_tracks(self, db, now_ts: float, newest_grab: dict | None = None) -> list[tuple[str, int]]:
+        """Close tracks not seen for track_timeout_seconds. Works on copies of their state and returns
+        their (camera, track id): drop them with _forget() only once the transaction has committed, so a
+        failed commit is simply retried on the next loop."""
         timeout = self.s["analytics"]["track_timeout_seconds"]
+        done = []
         for cam_id, states in self.tracks.items():
             seen = self.cam_ts.get(cam_id, now_ts)                # newest frame of this camera we processed
             grabbed = (newest_grab or {}).get(cam_id) or seen     # newest frame its reader decoded
@@ -204,7 +234,8 @@ class Pipeline:
             # never expires people who are still in view. Camera dead: fall back to the clock.
             ref = seen if now_ts - grabbed <= timeout else now_ts
             for tid in [t for t, st in states.items() if ref - st.last_seen > timeout]:
-                st = states.pop(tid)
+                st = states[tid].copy()
+                done.append((cam_id, tid))
                 for name in list(st.zone_visits):
                     self._close_visit(db, st, name, st.outside_since.get(name, st.last_seen))
                 tr = db.get(Track, st.db_id)
@@ -215,6 +246,11 @@ class Pipeline:
                     db.add(Event(ts=datetime.fromtimestamp(st.last_seen), camera_id=cam_id, kind="unknown_face",
                                  track_db_id=tr.id, image_path=tr.face_crop,
                                  details=f"track {tr.id} left without a face match (best {st.best_unknown_score:.2f})"))
+        return done
+
+    def _forget(self, done: list[tuple[str, int]]):
+        for cam_id, tid in done:
+            self.tracks[cam_id].pop(tid, None)
 
     def _write_occupancy(self, db, now_ts: float):
         if now_ts - self.last_occupancy < self.s["analytics"]["occupancy_every_seconds"]:
@@ -253,16 +289,21 @@ class Pipeline:
                 signal.signal(sig, lambda *_: stop.append(1))
             except (ValueError, OSError):  # not in the main thread
                 pass
+        last_maint = 0.0
         try:
             while not stop:
                 items = streams.new_frames()
-                if not items:
+                # Without frames, still run the maintenance below twice a second: if every camera drops
+                # at once (NVR reboot, switch or network outage), tracks and visits must still expire.
+                if not items and time.time() - last_maint < 0.5:
                     time.sleep(0.005)
                     continue
                 vis = {}
                 for i in range(0, len(items), batch):
                     chunk = items[i:i + batch]
                     dets = self.detector.detect([f for _, _, f in chunk])
+                    # state as of the last commit: restored if this batch's transaction fails
+                    saved = {c: {t: st.copy() for t, st in self.tracks[c].items()} for c in {c for c, _, _ in chunk}}
                     try:
                         with self.Session() as db:
                             for (cam_id, ts, frame), (people, machines) in zip(chunk, dets):
@@ -280,21 +321,24 @@ class Pipeline:
                                     vis[cam_id] = self._draw(cam_id, frame, cz, people, machines)
                             db.commit()
                     except SQLAlchemyError as e:
-                        # Keep running through a database hiccup. The rows of this batch were rolled
-                        # back, so forget the in-memory tracks that may point at them.
+                        # Keep running through a database hiccup. This batch's rows were rolled back, so
+                        # go back to the tracks / open visits of the last successful commit.
                         print(f"Database error, batch skipped: {e}")
-                        for cam_id, _, _ in chunk:
-                            self.tracks[cam_id] = {}
+                        self.tracks.update(saved)
                         time.sleep(1)
+                last_maint = time.time()
+                old_occupancy = self.last_occupancy
                 try:
                     with self.Session() as db:
                         now_ts = time.time()
-                        self._expire_tracks(db, now_ts, {c: s.read()[1] for c, s in streams.streams.items()})
+                        done = self._expire_tracks(db, now_ts, {c: s.read()[1] for c, s in streams.streams.items()})
                         self._write_occupancy(db, now_ts)
                         db.commit()
+                    self._forget(done)
                     if self.faces is not None:
                         self._reload_gallery()
                 except SQLAlchemyError as e:
+                    self.last_occupancy = old_occupancy
                     print(f"Database error: {e}")
                 if show and vis:
                     self._show(vis)
@@ -304,8 +348,9 @@ class Pipeline:
             print("Stopping: closing open tracks and zone visits...")
             streams.stop()
             with self.Session() as db:
-                self._expire_tracks(db, float("inf"))
+                done = self._expire_tracks(db, float("inf"))
                 db.commit()
+            self._forget(done)
             if show:
                 cv2.destroyAllWindows()
 

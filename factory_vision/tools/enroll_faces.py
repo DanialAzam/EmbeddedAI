@@ -56,10 +56,13 @@ def main():
             person = db.scalar(select(Person).where(Person.name == args.remove))
             if person is None:
                 sys.exit(f"no person named {args.remove}")
-            # delete the face crops saved when this person was recognised
-            for (crop,) in db.execute(select(Track.face_crop).where(Track.person_id == person.id,
-                                                                     Track.face_crop.is_not(None))):
-                Path(crop).unlink(missing_ok=True)
+            # delete the face crops saved when this person was recognised (and any unknown crop of the
+            # same track from before they were recognised)
+            for tid, cam, crop in db.execute(select(Track.id, Track.camera_id, Track.face_crop)
+                                             .where(Track.person_id == person.id)):
+                for f in (crop, DATA_DIR / "faces" / "unknown" / f"{cam}_track{tid}.jpg"):
+                    if f:
+                        Path(f).unlink(missing_ok=True)
             db.execute(update(Track).where(Track.person_id == person.id).values(person_id=None, face_crop=None))
             # identification events name the person in their text: delete them; other events just lose the link
             db.execute(delete(Event).where(Event.person_id == person.id, Event.kind == "person_identified"))
@@ -84,45 +87,53 @@ def main():
     if not folders:
         sys.exit(f"no person folders in {root}")
 
+    # 1) what is enrolled already (a short read)
+    with Session() as db:
+        known = set() if args.rebuild else {src for (src,) in db.execute(select(FaceEmbedding.source))}
+
+    # 2) compute the embeddings WITHOUT holding a database transaction, so a running pipeline is never
+    #    blocked while the face models work through the photos
+    todo: dict[str, list] = {}
+    for d in folders:
+        vecs = todo.setdefault(d.name, [])
+        skipped = 0
+        for img_path in sorted(d.iterdir()):
+            if img_path.suffix.lower() not in IMG_EXT or str(img_path) in known:
+                continue
+            img = cv2.imread(str(img_path))
+            if img is None:
+                continue
+            # Small CCTV crops: upscale so the detector can find the face.
+            if min(img.shape[:2]) < 160:
+                img = cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            res = eng.best_face(img, min_face_px=20, min_det_score=0.5)
+            if res is None:
+                # Tight face crops (e.g. moved here from data/faces/unknown) give the detector no
+                # context: add a border around the image and try again.
+                h, w = img.shape[:2]
+                padded = cv2.copyMakeBorder(img, h // 2, h // 2, w // 2, w // 2, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+                res = eng.best_face(padded, min_face_px=20, min_det_score=0.5)
+            if res is None:
+                skipped += 1
+                print(f"   no face: {img_path}")
+                continue
+            vecs.append((res[0], str(img_path)))
+        print(f"{d.name}: +{len(vecs)} embeddings ({skipped} images without a usable face)")
+
+    # 3) write everything in one short transaction
     with Session() as db:
         if args.rebuild:
+            q = delete(FaceEmbedding)
             if args.person:
-                p = db.scalar(select(Person).where(Person.name == args.person))
-                if p is not None:
-                    db.execute(delete(FaceEmbedding).where(FaceEmbedding.person_id == p.id))
-            else:
-                db.execute(delete(FaceEmbedding))
-        known = {e.source for e in db.scalars(select(FaceEmbedding))}
-        for d in folders:
-            person = db.scalar(select(Person).where(Person.name == d.name))
+                q = q.where(FaceEmbedding.person_id.in_(select(Person.id).where(Person.name == args.person)))
+            db.execute(q)
+        for name, vecs in todo.items():
+            person = db.scalar(select(Person).where(Person.name == name))
             if person is None:
-                person = Person(name=d.name)
+                person = Person(name=name)
                 db.add(person)
                 db.flush()
-            added = skipped = 0
-            for img_path in sorted(d.iterdir()):
-                if img_path.suffix.lower() not in IMG_EXT or str(img_path) in known:
-                    continue
-                img = cv2.imread(str(img_path))
-                if img is None:
-                    continue
-                # Small CCTV crops: upscale so the detector can find the face.
-                if min(img.shape[:2]) < 160:
-                    img = cv2.resize(img, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-                res = eng.best_face(img, min_face_px=20, min_det_score=0.5)
-                if res is None:
-                    # Tight face crops (e.g. moved here from data/faces/unknown) give the detector no
-                    # context: add a border around the image and try again.
-                    h, w = img.shape[:2]
-                    padded = cv2.copyMakeBorder(img, h // 2, h // 2, w // 2, w // 2, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-                    res = eng.best_face(padded, min_face_px=20, min_det_score=0.5)
-                if res is None:
-                    skipped += 1
-                    print(f"   no face: {img_path}")
-                    continue
-                db.add(FaceEmbedding(person_id=person.id, vector=res[0].tobytes(), source=str(img_path)))
-                added += 1
-            print(f"{d.name}: +{added} embeddings ({skipped} images without a usable face)")
+            db.add_all(FaceEmbedding(person_id=person.id, vector=v.tobytes(), source=src) for v, src in vecs)
         db.commit()
     print("Done. A running pipeline loads the updated gallery within a minute.")
 

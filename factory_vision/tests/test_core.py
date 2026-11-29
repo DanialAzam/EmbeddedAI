@@ -1,6 +1,7 @@
 """Unit tests that run without a GPU, cameras or model downloads.   python -m pytest tests -q"""
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +10,8 @@ import supervision as sv
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sqlalchemy import text  # noqa: E402
 
-from fv.db import (Event, FaceEmbedding, Occupancy, Person, Track, ZoneVisit, make_engine,  # noqa: E402
-                   make_session_factory)
+from fv.db import (Event, FaceEmbedding, Occupancy, Person, Track, ZoneVisit, close_stale_visits,  # noqa: E402
+                   make_engine, make_session_factory)
 from fv.detector import suppress_machine_confusions  # noqa: E402
 from fv.faces import Gallery  # noqa: E402
 from fv.pipeline import Pipeline  # noqa: E402
@@ -77,7 +78,7 @@ def test_track_zone_events_and_expiry(tmp_path):
     with p.Session() as db:
         p._handle_camera(db, "cam01", t0, frame, dets([40, 20, 60, 90], 7))        # inside "danger"
         p._handle_camera(db, "cam01", t0 + 3, frame, dets([120, 20, 140, 90], 7))  # left it
-        p._expire_tracks(db, t0 + 100)
+        p._forget(p._expire_tracks(db, t0 + 100))
         db.commit()
         assert db.query(Track).count() == 1
         zv = db.query(ZoneVisit).one()
@@ -102,17 +103,35 @@ def test_frames_without_a_face_do_not_use_up_attempts(tmp_path):
                     "min_det_score": 0.5, "match_threshold": 0.45, "save_unknown_crops": False}
     ali = np.eye(512, dtype=np.float32)[0]
     p.gallery = Gallery(ali[None], [1], {1: "Ali"})
-    p.faces = FakeFaces([None] * 5 + [(ali, np.array([0, 0, 10, 10]), 0.9)])  # back turned for 5 frames
+    p.faces = FakeFaces([None] * 5 + [(ali, np.array([0, 0, 10, 10]), 0.9)])  # back turned for 5 looks
     frame = np.zeros((100, 200, 3), np.uint8)
     t0 = time.time()
     with p.Session() as db:
         db.add(Person(id=1, name="Ali"))
-        for i in range(6):
-            p._handle_camera(db, "cam01", t0 + i, frame, dets([120, 20, 140, 90], 3))
+        for i in range(60):
+            p._handle_camera(db, "cam01", t0 + i * 0.1, frame, dets([120, 20, 140, 90], 3))
         db.commit()
-        assert db.query(Track).one().person_id == 1
+        assert db.query(Track).one().person_id == 1      # attempts_per_track=2 was not used up
         assert db.query(Event).filter_by(kind="person_identified").count() == 1
     assert p.tracks["cam01"][3].person_id == 1
+    assert p.faces.results == []                        # 6 looks in 60 frames: no-face looks back off
+
+
+def test_removed_person_is_not_written(tmp_path):
+    """enroll_faces.py --remove while the pipeline runs: the stale gallery must not write the old id."""
+    p = _pipeline(tmp_path)
+    p.s["faces"] = {"attempts_per_track": 5, "retry_every_n_frames": 1, "min_face_px": 10,
+                    "min_det_score": 0.5, "match_threshold": 0.45, "save_unknown_crops": False}
+    ali = np.eye(512, dtype=np.float32)[0]
+    p.gallery = Gallery(ali[None], [1], {1: "Ali"})          # loaded before Ali was removed
+    p.faces = FakeFaces([(ali, np.array([0, 0, 10, 10]), 0.9)])
+    p.last_gallery_check = time.time()
+    with p.Session() as db:                                   # no persons row: Ali was removed
+        p._handle_camera(db, "cam01", time.time(), np.zeros((100, 200, 3), np.uint8), dets([120, 20, 140, 90], 3))
+        db.commit()
+        assert db.query(Track).one().person_id is None
+        assert db.query(Event).filter_by(kind="person_identified").count() == 0
+    assert p.last_gallery_check == 0.0                        # forces a gallery reload
 
 
 def test_occupancy_samples_every_live_camera(tmp_path):
@@ -174,6 +193,22 @@ def test_slow_processing_does_not_expire_people_still_in_view(tmp_path):
         p._expire_tracks(db, t0 + 30, {"cam01": t0 + 29.9})
         assert 9 in p.tracks["cam01"]
         # the camera died 30 s ago: the person is expired by the clock
-        p._expire_tracks(db, t0 + 30, {"cam01": t0})
+        p._forget(p._expire_tracks(db, t0 + 30, {"cam01": t0}))
         assert 9 not in p.tracks["cam01"]
         db.commit()
+
+
+def test_visits_left_open_by_a_crash_are_closed_at_the_last_sighting(tmp_path):
+    S = make_session_factory(f"sqlite:///{tmp_path}/c.db")
+    t0 = datetime(2026, 11, 29, 8, 0, 0)
+    with S() as db:
+        for cam in ("cam01", "cam09"):  # cam09 belongs to another PC writing to the same database
+            tr = Track(camera_id=cam, track_id=1, first_seen=t0, last_seen=t0.replace(minute=5))
+            db.add(tr)
+            db.flush()
+            db.add(ZoneVisit(track_db_id=tr.id, camera_id=cam, zone_name="press", zone_type="machine", entered_at=t0))
+        db.commit()
+        assert close_stale_visits(db, ["cam01"]) == 1
+        db.commit()
+        got = {v.camera_id: (v.exited_at, v.dwell_seconds) for v in db.query(ZoneVisit)}
+    assert got == {"cam01": (t0.replace(minute=5), 300.0), "cam09": (None, None)}

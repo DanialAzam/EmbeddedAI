@@ -97,6 +97,9 @@ pip install onnxruntime-gpu
 python tools/check_env.py
 ```
 
+`check_env.py` opens a real onnxruntime session on the GPU. If it says onnxruntime "could not load CUDA/cuDNN", the
+onnxruntime message printed just above names the missing library and the CUDA/cuDNN versions it needs.
+
 Notes:
 * Never run `pip install -U ...` in this environment afterwards: it can swap the CUDA build of PyTorch for the
   CPU one, or bring the CPU onnxruntime back. Re-run `tools/check_env.py` after any change.
@@ -187,6 +190,10 @@ python tools/train_detector.py --model yolov8m.pt --epochs 100 --imgsz 960
 Add the hard cases to the dataset and retrain: machines called "person", people half hidden behind machines,
 and IR night frames. Class 0 must remain `person`.
 
+`auto_label.py` is safe to run again after collecting more frames: images already in the dataset keep their
+train/val split and your corrected labels, and only new images are pre-labelled. `--overwrite` re-labels everything
+and throws away your manual edits.
+
 ## 6. Run
 
 ```bash
@@ -206,6 +213,9 @@ docker compose up -d
 #   (or set env FV_DATABASE_URL)
 ```
 
+If the password contains `@ : / ? # %` or spaces, URL-encode it in `database.url` (not in `FV_DB_PASSWORD`):
+`python -c "import urllib.parse; print(urllib.parse.quote('your-password', safe=''))"`.
+
 | table | what's in it |
 |---|---|
 | `persons` | enrolled workers |
@@ -215,13 +225,14 @@ docker compose up -d
 | `events` | `restricted_zone`, `person_identified`, `unknown_face` |
 | `occupancy` | people per camera/zone every 60 s |
 
-Example query, for each worker today: first seen, last seen, and minutes at each machine zone.
+Example query: minutes each worker spent in each machine zone today. Zone names belong to one camera, so group by
+camera too (the ROI editor's default names already start with the camera id).
 
 ```sql
-SELECT p.name, z.zone_name, ROUND(CAST(SUM(z.dwell_seconds)/60.0 AS NUMERIC), 1) AS minutes
+SELECT p.name, z.camera_id, z.zone_name, ROUND(CAST(SUM(z.dwell_seconds)/60.0 AS NUMERIC), 1) AS minutes
 FROM zone_visits z JOIN tracks t ON t.id=z.track_db_id JOIN persons p ON p.id=t.person_id
 WHERE z.zone_type='machine' AND z.entered_at >= '2026-11-29'      -- timestamps are local time
-GROUP BY p.name, z.zone_name ORDER BY p.name;
+GROUP BY p.name, z.camera_id, z.zone_name ORDER BY p.name;
 ```
 
 ## Sizing for 16 cameras
@@ -235,9 +246,11 @@ These are rough estimates and not benchmarked. Measure on your own PC with `--sh
 | RTX 4090 / A4000+ | yolov8m/l, 15 FPS/cam | comfortable, with headroom for TensorRT |
 
 Face detection runs on every 5th frame of each **unidentified** person (`faces.retry_every_n_frames`) until they are
-identified, or until `faces.attempts_per_track` faces were seen without a match; frames where no face is visible do
-not count. Identified people cost nothing extra. With many unidentified people in view, raise `retry_every_n_frames`.
-`tools/check_env.py` must show the CUDA provider for onnxruntime, otherwise this runs on the CPU. For more speed, export to
+identified, or until `faces.attempts_per_track` faces were seen without a match. Looks that find no face (someone
+facing away) do not use up attempts, but each one doubles the wait before the next look, up to 16 times
+`retry_every_n_frames`; the wait resets when a face is seen. Identified people cost nothing extra. With many
+unidentified people in view, raise `retry_every_n_frames`.
+`tools/check_env.py` must say onnxruntime runs on the GPU, otherwise this runs on the CPU. For more speed, export to
 TensorRT (`train_detector.py --export engine`) and point `detector.weights` at the `.engine` file.
 RTSP decoding of 16 main streams is CPU-heavy, so plan for 8 or more CPU cores.
 
@@ -255,7 +268,8 @@ RTSP decoding of 16 main streams is CPU-heavy, so plan for 8 or more CPU cores.
 
 `python run.py` stops cleanly on Ctrl+C and on SIGTERM (systemd `stop`, Docker, Windows service wrappers such as NSSM):
 it finishes the current database transaction, then closes open tracks and zone visits. If the database is briefly
-unavailable, the batch is skipped and the pipeline keeps running.
+unavailable, the batch is skipped and the pipeline keeps running. After a crash or power cut, the next start closes
+any zone visits left open, ending each one at the person's last sighting.
 
 ## Security and privacy
 

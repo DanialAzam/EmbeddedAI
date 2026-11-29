@@ -41,20 +41,27 @@ class FaceEngine:
                   "'onnxruntime-gpu', or CUDA/cuDNN is missing. Run  python tools/check_env.py")
 
     def best_face(self, img_bgr: np.ndarray, min_face_px: int = 40, min_det_score: float = 0.6):
-        """Largest confident face in the image -> (embedding[512] normalised, bbox, det_score) or None."""
-        faces = self.app.get(img_bgr)
+        """Largest confident face in the image -> (embedding[512] normalised, bbox, det_score) or None.
+
+        Runs the detector first and ArcFace only on the chosen face (FaceAnalysis.get would embed every
+        detected face, including the ones too small to use)."""
+        from insightface.app.common import Face
+
+        bboxes, kpss = self.app.det_model.detect(img_bgr, max_num=0, metric="default")
         best = None
-        for f in faces:
-            x1, y1, x2, y2 = f.bbox
-            if min(x2 - x1, y2 - y1) < min_face_px or f.det_score < min_det_score:
+        for i in range(bboxes.shape[0]):
+            x1, y1, x2, y2, score = bboxes[i]
+            if min(x2 - x1, y2 - y1) < min_face_px or score < min_det_score:
                 continue
             area = (x2 - x1) * (y2 - y1)
             if best is None or area > best[0]:
-                best = (area, f)
+                best = (area, i)
         if best is None:
             return None
-        f = best[1]
-        return f.normed_embedding.astype(np.float32), f.bbox.astype(int), float(f.det_score)
+        i = best[1]
+        face = Face(bbox=bboxes[i, :4], kps=None if kpss is None else kpss[i], det_score=float(bboxes[i, 4]))
+        self.app.models["recognition"].get(img_bgr, face)
+        return face.normed_embedding.astype(np.float32), face.bbox.astype(int), float(face.det_score)
 
 
 class Gallery:

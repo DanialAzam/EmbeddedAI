@@ -1,16 +1,20 @@
 # Optional PostgreSQL for production analytics.
 #   docker compose up -d
 # then set database.url in config/settings.yaml to
-#   postgresql+psycopg2://fv:fv_change_me@localhost:5432/factory_vision
+#   postgresql+psycopg2://fv:YOUR_PASSWORD@localhost:5432/factory_vision
+# Set the password first (it is only read when the database is created the first time):
+#   Linux:   export FV_DB_PASSWORD='a-long-random-password'
+#   Windows: set FV_DB_PASSWORD=a-long-random-password
+# The port is bound to 127.0.0.1 so the database is not reachable from the factory network.
 services:
   db:
     image: postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_USER: fv
-      POSTGRES_PASSWORD: fv_change_me
+      POSTGRES_PASSWORD: ${FV_DB_PASSWORD:?set FV_DB_PASSWORD first}
       POSTGRES_DB: factory_vision
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: ["fv_pg:/var/lib/postgresql/data"]
 volumes:
   fv_pg:

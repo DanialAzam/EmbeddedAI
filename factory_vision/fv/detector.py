@@ -7,10 +7,23 @@ import supervision as sv
 
 class MultiCamDetector:
     def __init__(self, det_cfg: dict, trk_cfg: dict):
+        if not hasattr(sv, "ByteTrack"):  # fail at start-up, not on the first person
+            raise ImportError(f"supervision {sv.__version__} has no ByteTrack (removed in 0.31). "
+                              'Install a supported version:  pip install "supervision>=0.22,<0.31"')
         from ultralytics import YOLO
+        from ultralytics.utils import DEFAULT_CFG_DICT
 
-        self.model = YOLO(det_cfg["weights"])
+        from .config import resolve
+
+        # Relative weight paths are relative to factory_vision/ (like every other path in the config);
+        # a bare model name such as yolov8m.pt that does not exist locally is downloaded by ultralytics.
+        weights = str(det_cfg["weights"])
+        self.model = YOLO(str(resolve(weights)) if resolve(weights).exists() else weights)
         self.cfg = det_cfg
+        # FP16 on the GPU. Newer ultralytics replaced the 'half' argument with 'quantize=16'.
+        self.precision = {}
+        if det_cfg.get("half") and str(det_cfg.get("device", "")).lower() != "cpu":
+            self.precision = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
         self.trk_cfg = trk_cfg
         names = self.model.names  # {id: name}
         self.class_names = names
@@ -18,6 +31,12 @@ class MultiCamDetector:
         if not matches:
             raise ValueError(f"person_class '{det_cfg.get('person_class')}' not in model classes {names}")
         self.person_cls = matches[0]
+        # Which non-person classes count as "machines" (empty = every other class of the model).
+        wanted = set(det_cfg.get("machine_classes") or [])
+        unknown = wanted - set(names.values())
+        if unknown:
+            raise ValueError(f"machine_classes {sorted(unknown)} not in model classes {names}")
+        self.machine_cls = np.array([i for i, n in names.items() if i != self.person_cls and (not wanted or n in wanted)])
         self.trackers: dict[str, sv.ByteTrack] = {}
 
     def _tracker(self, cam_id: str) -> sv.ByteTrack:
@@ -35,12 +54,13 @@ class MultiCamDetector:
         """Run one GPU batch. Returns [(people, machines), ...] in the same order as frames."""
         c = self.cfg
         results = self.model.predict(frames, conf=c["conf"], iou=c["iou"], imgsz=c["imgsz"],
-                                     device=c["device"], half=c.get("half", False), verbose=False)
+                                     device=c["device"], verbose=False, **self.precision)
         out = []
         for res in results:
             det = sv.Detections.from_ultralytics(res)
             is_person = det.class_id == self.person_cls
-            out.append((det[is_person], det[~is_person]))
+            is_machine = np.isin(det.class_id, self.machine_cls)
+            out.append((det[is_person], det[is_machine]))
         return out
 
     def track(self, cam_id: str, people: sv.Detections) -> sv.Detections:

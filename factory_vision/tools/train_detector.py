@@ -52,7 +52,9 @@ def main():
     metrics = YOLO(str(best)).val(data=str(tmp), imgsz=args.imgsz, device=args.device)
     print("mAP50-95:", metrics.box.map, " mAP50:", metrics.box.map50)
     if args.export:
-        out = YOLO(str(best)).export(format=args.export, imgsz=args.imgsz, half=True, device=args.device)
+        from ultralytics.utils import DEFAULT_CFG_DICT
+        fp16 = {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}  # newer ultralytics renamed it
+        out = YOLO(str(best)).export(format=args.export, imgsz=args.imgsz, device=args.device, **fp16)
         print("Exported:", out)
     print(f"\nSet detector.weights in config/settings.yaml to:\n  {best}")
 

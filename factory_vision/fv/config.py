@@ -15,9 +15,17 @@ DATA_DIR = ROOT / "data"
 _ENV = re.compile(r"\$\{(\w+)\}")
 
 
+_WARNED: set[str] = set()
+
+
 def _expand_env(text: str) -> str:
-    """Replace ${VAR} with the environment variable (empty if unset)."""
-    return _ENV.sub(lambda m: os.environ.get(m.group(1), ""), text)
+    """Replace ${VAR} with the environment variable. Warns once when it is not set (e.g. DAHUA_PASS)."""
+    def sub(m):
+        if m.group(1) not in os.environ and m.group(1) not in _WARNED:
+            _WARNED.add(m.group(1))
+            print(f"WARNING: environment variable {m.group(1)} is not set (used in config)")
+        return os.environ.get(m.group(1), "")
+    return _ENV.sub(sub, text)
 
 
 def load_settings(path: str | Path | None = None) -> dict:

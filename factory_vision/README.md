@@ -61,6 +61,7 @@ factory_vision/
   fv/faces.py                 SCRFD + ArcFace, gallery matching
   fv/db.py                    database schema (SQLite or PostgreSQL)
   fv/pipeline.py              main loop and analytics
+  tools/check_env.py          check GPU, onnxruntime, OpenCV, tracker and database before running
   tools/test_cameras.py       check all 16 streams
   tools/roi_editor.py         draw zones per camera
   tools/enroll_faces.py       "train" faces (enrol workers)
@@ -74,17 +75,35 @@ factory_vision/
 
 ## 1. Install (Windows or Linux PC with an NVIDIA GPU)
 
+Use **Python 3.11** (3.10 to 3.13 also resolve; the end-to-end test ran on 3.11).
+
 ```bash
 cd factory_vision
 python -m venv .venv && . .venv/bin/activate        # Windows: .venv\Scripts\activate
-# PyTorch with CUDA first, matching your driver: https://pytorch.org/get-started/locally/
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+
+# 1. PyTorch with CUDA FIRST. Copy the exact command for your driver from
+#    https://pytorch.org/get-started/locally/  (Package: pip, Compute Platform: CUDA).
+#    On Windows the plain "pip install torch" from PyPI is CPU-only.
+
+# 2. Everything else
 pip install -r requirements.txt
-python -c "import torch; print(torch.cuda.is_available())"     # must print True
+
+# 3. insightface installs the CPU "onnxruntime", which hides "onnxruntime-gpu" (same module name).
+#    Without this step face recognition silently runs on the CPU.
+pip uninstall -y onnxruntime onnxruntime-gpu
+pip install onnxruntime-gpu
+
+# 4. Check: every line should say OK
+python tools/check_env.py
 ```
 
-On Windows, `insightface` needs the "Desktop development with C++" workload from the
-Visual Studio Build Tools (https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+Notes:
+* Never run `pip install -U ...` in this environment afterwards: it can swap the CUDA build of PyTorch for the
+  CPU one, or bring the CPU onnxruntime back. Re-run `tools/check_env.py` after any change.
+* `pip check` will report that insightface wants `onnxruntime`. That is expected: `onnxruntime-gpu` provides it.
+* `supervision` is pinned below 0.31 because 0.31 removed the ByteTrack tracker this project uses.
+* If `insightface` has to build from source on Windows, it needs the "Desktop development with C++" workload from the
+  Visual Studio Build Tools (https://visualstudio.microsoft.com/visual-cpp-build-tools/).
 
 ## 2. Connect the 16 Dahua cameras
 
@@ -97,7 +116,9 @@ rtsp://USER:PASS@NVR_IP:554/cam/realmonitor?channel=5&subtype=0       # camera 5
 
 * `subtype=0` is the main stream (best for faces). `subtype=1` is the sub stream (lighter, often too small for faces).
 * Keep the password out of git: leave `${DAHUA_PASS}` in the file and set the env var
-  (`set DAHUA_PASS=...` on Windows, `export DAHUA_PASS=...` on Linux).
+  (`set DAHUA_PASS=...` on Windows, `export DAHUA_PASS=...` on Linux). The pipeline warns if it is not set.
+* If the password contains special characters, URL-encode them in the RTSP URL / env var:
+  `@` → `%40`, `#` → `%23`, `:` → `%3A`, `/` → `%2F`, `?` → `%3F`, `%` → `%25`. For example `Fact@ry#1` becomes `Fact%40ry%231`.
 * In the camera web UI, set **H.264** (not H.265+/Smart Codec), I-frame interval of about 2x the FPS, and 10 to 15 FPS.
   Turn **WDR** on for doorways with backlight.
 * Face recognition needs at least **~40 px between the eyes**. Point a few cameras at entrances and corridors at
@@ -124,6 +145,9 @@ Click points, press ENTER, and type a name. Keys 1 to 5 set the zone type:
 | `count` | any area you want counts and dwell time for |
 
 Zones are stored in `config/zones.json` and scaled automatically if the stream resolution changes.
+The zone test uses the point where the person stands (bottom-centre of their box). A visit ends only after the person
+has been outside the zone for `analytics.zone_exit_grace_seconds` (default 2 s), so someone standing on a zone edge
+does not create dozens of tiny visits or repeated restricted-zone alerts.
 
 ## 4. Enrol faces (training the face model)
 
@@ -135,7 +159,10 @@ data/faces/enroll/Sara_Ahmed/*.jpg
 ```bash
 python tools/enroll_faces.py
 python tools/enroll_faces.py --list
+python tools/enroll_faces.py --remove Ali_Khan     # delete a person and their face data
 ```
+
+A running pipeline picks up new or removed people within a minute; no restart needed.
 
 Use photos taken with a phone at different angles, with and without helmet or glasses, **plus a few crops from
 your own CCTV**, because those match best. ArcFace does not need retraining: each photo becomes a 512-d vector.
@@ -165,7 +192,7 @@ and IR night frames. Class 0 must remain `person`.
 ```bash
 python run.py --show                 # with a 4x4 mosaic window (q to quit)
 python run.py                        # headless, as a service
-streamlit run dashboard/app.py       # dashboard at http://localhost:8501
+streamlit run dashboard/app.py --server.address 127.0.0.1    # dashboard at http://localhost:8501
 ```
 
 ### Database
@@ -173,8 +200,9 @@ streamlit run dashboard/app.py       # dashboard at http://localhost:8501
 SQLite (`data/factory_vision.db`) works out of the box. For production, use PostgreSQL:
 
 ```bash
+export FV_DB_PASSWORD='a-long-random-password'     # Windows: set FV_DB_PASSWORD=...
 docker compose up -d
-# config/settings.yaml -> database.url: postgresql+psycopg2://fv:fv_change_me@localhost:5432/factory_vision
+# config/settings.yaml -> database.url: postgresql+psycopg2://fv:<password>@localhost:5432/factory_vision
 #   (or set env FV_DATABASE_URL)
 ```
 
@@ -190,9 +218,9 @@ docker compose up -d
 Example query, for each worker today: first seen, last seen, and minutes at each machine zone.
 
 ```sql
-SELECT p.name, z.zone_name, ROUND(SUM(z.dwell_seconds)/60.0,1) AS minutes
+SELECT p.name, z.zone_name, ROUND(CAST(SUM(z.dwell_seconds)/60.0 AS NUMERIC), 1) AS minutes
 FROM zone_visits z JOIN tracks t ON t.id=z.track_db_id JOIN persons p ON p.id=t.person_id
-WHERE z.zone_type='machine' AND z.entered_at >= CURRENT_DATE
+WHERE z.zone_type='machine' AND z.entered_at >= '2026-11-29'      -- timestamps are local time
 GROUP BY p.name, z.zone_name ORDER BY p.name;
 ```
 
@@ -206,17 +234,41 @@ These are rough estimates and not benchmarked. Measure on your own PC with `--sh
 | RTX 4070 / 3080 | yolov8m, imgsz 960, 10 FPS/cam | comfortable |
 | RTX 4090 / A4000+ | yolov8m/l, 15 FPS/cam | comfortable, with headroom for TensorRT |
 
-Faces run only a few times per track (until identified), so they add little load. For more speed, export to
+Face detection runs on every 5th frame of each **unidentified** person (`faces.retry_every_n_frames`) until they are
+identified, or until `faces.attempts_per_track` faces were seen without a match; frames where no face is visible do
+not count. Identified people cost nothing extra. With many unidentified people in view, raise `retry_every_n_frames`.
+`tools/check_env.py` must show the CUDA provider for onnxruntime, otherwise this runs on the CPU. For more speed, export to
 TensorRT (`train_detector.py --export engine`) and point `detector.weights` at the `.engine` file.
 RTSP decoding of 16 main streams is CPU-heavy, so plan for 8 or more CPU cores.
 
 ## How "human vs machine" is decided
 
-1. The detector has separate classes for `person` and each machine type, trained on your own footage.
-2. A `person` box that almost overlaps (IoU ≥ 0.7) a more confident machine box is dropped. This covers robot arms and
-   humanoid machine parts.
+1. The detector has separate classes for `person` and each machine type, trained on your own footage. List those
+   machine class names in `detector.machine_classes`. While it is empty, every non-person class counts as a machine,
+   which with the stock COCO model includes chairs, cups and so on.
+2. A `person` box that almost overlaps (IoU ≥ `detector.suppress_iou`, default 0.7) a more confident machine box is
+   dropped. This covers robot arms and humanoid machine parts. Set it to 0 to turn this off.
 3. `ignore` zones remove fixed false positives (posters, mannequins, reflections).
 4. ByteTrack only starts a new track from a confident detection (`tracker.track_activation_threshold`), which keeps weak one-off detections out of the analytics.
+
+## Running it as a service
+
+`python run.py` stops cleanly on Ctrl+C and on SIGTERM (systemd `stop`, Docker, Windows service wrappers such as NSSM):
+it finishes the current database transaction, then closes open tracks and zone visits. If the database is briefly
+unavailable, the batch is skipped and the pipeline keeps running.
+
+## Security and privacy
+
+This system stores biometric data. By default:
+* the dashboard should listen on this PC only (`--server.address 127.0.0.1`). Streamlit has no login; if other PCs need
+  it, put it behind a reverse proxy with authentication or a VPN rather than `--server.address 0.0.0.0`;
+* PostgreSQL from `docker-compose.yml` listens on 127.0.0.1 only and its password comes from `FV_DB_PASSWORD`;
+* face images are stored in `data/faces/enroll/` (enrolment photos), `data/faces/seen/` (recognised),
+  `data/faces/unknown/` (not recognised) and `data/snapshots/` (restricted-zone alerts), and face embeddings in the
+  `face_embeddings` table. Restrict access to the `data/` folder and the database, and delete old crops on a schedule
+  that matches your retention policy;
+* to remove a worker completely: `python tools/enroll_faces.py --remove Name` (deletes their embeddings and recognised
+  face crops, and turns their past sightings into "unknown"), then delete the `data/faces/enroll/Name/` folder.
 
 ## Tests
 

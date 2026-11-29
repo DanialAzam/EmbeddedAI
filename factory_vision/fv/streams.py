@@ -52,7 +52,7 @@ class CameraStream:
             self.connected = True
             last = 0.0
             while not self._stop.is_set():
-                ok = cap.grab()  # grab is cheap; only decode frames we keep
+                ok = cap.grab()  # reads + decodes (H.264 needs every frame); retrieve() only converts kept frames
                 if not ok:
                     print(f"[{self.cam_id}] stream lost, reconnecting")
                     break

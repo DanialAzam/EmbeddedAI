@@ -81,7 +81,7 @@ def main():
         k = cv2.waitKey(30) & 0xFF
         if k in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
             ztype[0] = ZONE_TYPES[k - ord("1")]
-        elif k == 13 and len(pts) >= 3:
+        elif k in (10, 13) and len(pts) >= 3:   # ENTER is 13 on Windows, 10 or 13 on Linux
             name = input(f"Zone name (type={ztype[0]}): ").strip() or f"{ztype[0]}_{len(cam['zones']) + 1}"
             cam["zones"].append({"name": name, "type": ztype[0], "points": [list(p) for p in pts]})
             pts.clear()

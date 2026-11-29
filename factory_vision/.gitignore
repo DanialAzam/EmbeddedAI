@@ -10,3 +10,6 @@ runs/
 *.engine
 *.onnx
 !.gitkeep
+__pycache__/
+*.pyc
+.pytest_cache/

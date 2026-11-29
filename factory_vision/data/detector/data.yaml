@@ -1,0 +1,14 @@
+# Detector dataset (YOLO format). Class 0 MUST stay "person".
+# Rename / add machine classes to match YOUR floor, then label them.
+path: data/detector/dataset       # relative to factory_vision/ (train_detector.py resolves it)
+train: images/train
+val: images/val
+names:
+  0: person
+  1: cnc_machine
+  2: lathe
+  3: press
+  4: robot_arm
+  5: conveyor
+  6: forklift
+  7: other_machine

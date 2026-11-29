@@ -1,0 +1,12 @@
+data/factory_vision.db
+data/faces/enroll/*/
+data/faces/unknown/*
+data/faces/seen/*
+data/snapshots/
+data/detector/raw/
+data/detector/dataset/
+runs/
+*.pt
+*.engine
+*.onnx
+!.gitkeep

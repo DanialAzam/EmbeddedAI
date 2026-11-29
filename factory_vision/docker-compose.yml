@@ -1,0 +1,16 @@
+# Optional PostgreSQL for production analytics.
+#   docker compose up -d
+# then set database.url in config/settings.yaml to
+#   postgresql+psycopg2://fv:fv_change_me@localhost:5432/factory_vision
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fv
+      POSTGRES_PASSWORD: fv_change_me
+      POSTGRES_DB: factory_vision
+    ports: ["5432:5432"]
+    volumes: ["fv_pg:/var/lib/postgresql/data"]
+volumes:
+  fv_pg:
